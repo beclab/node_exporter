@@ -89,6 +89,10 @@ type diskstatsCollector struct {
 	deviceMapperInfoDesc    typedFactorDesc
 	ataDescs                map[string]typedFactorDesc
 	smartctlDesc            typedFactorDesc
+	tempCelsiusDesc         typedFactorDesc
+	powerOnHoursDesc        typedFactorDesc
+	dataBytesWrittenDesc    typedFactorDesc
+	dataBytesReadDesc       typedFactorDesc
 	logger                  *slog.Logger
 	getUdevDeviceProperties func(uint32, uint32) (udevInfo, error)
 	smartctl                *Smartctl
@@ -266,9 +270,37 @@ func NewDiskstatsCollector(logger *slog.Logger) (Collector, error) {
 		smartctlDesc: typedFactorDesc{
 			desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, diskSubsystem, "smartctl_info"),
 				"Info of smartctl command.",
-				[]string{"device", "name", "type", "serial", "model", "vendor", "health_ok", "firmware", "capacity", "protocol", "logical_block_size", "physical_block_size", "rotational", "pcie_version", "sata_version"},
+				[]string{"device", "name", "type", "serial", "model", "vendor", "health_ok", "firmware", "capacity", "protocol", "logical_block_size", "physical_block_size", "rotational", "pcie_version", "sata_version", "smart_status"},
 				nil,
 			), valueType: prometheus.GaugeValue,
+		},
+		tempCelsiusDesc: typedFactorDesc{
+			desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, diskSubsystem, "temp_celsius"),
+				"temp_celsius from smartctl",
+				diskLabelNames,
+				nil,
+			), valueType: prometheus.GaugeValue,
+		},
+		powerOnHoursDesc: typedFactorDesc{
+			desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, diskSubsystem, "power_on_hours"),
+				"power_on_hours from smartctl",
+				diskLabelNames,
+				nil,
+			), valueType: prometheus.GaugeValue,
+		},
+		dataBytesWrittenDesc: typedFactorDesc{
+			desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, diskSubsystem, "data_bytes_written"),
+				"data_bytes_written from smartctl",
+				diskLabelNames,
+				nil,
+			), valueType: prometheus.CounterValue,
+		},
+		dataBytesReadDesc: typedFactorDesc{
+			desc: prometheus.NewDesc(prometheus.BuildFQName(namespace, diskSubsystem, "data_bytes_read"),
+				"data_bytes_read from smartctl",
+				diskLabelNames,
+				nil,
+			), valueType: prometheus.CounterValue,
 		},
 		logger:     logger,
 		smartctl:   SmartctlNew(),
@@ -291,10 +323,7 @@ func (c *diskstatsCollector) Update(ch chan<- prometheus.Metric) error {
 		return fmt.Errorf("couldn't get diskstats: %w", err)
 	}
 
-	smartctlResult, err := c.scan()
-	if err != nil {
-		c.logger.Info("Failed to get smartctl result", "err", err)
-	}
+	smartctlHints := c.smartctlScanHints()
 
 	nvmePaths, err := c.nvmePciCtl.nvmeSubsystemList()
 	if err != nil {
@@ -314,11 +343,6 @@ func (c *diskstatsCollector) Update(ch chan<- prometheus.Metric) error {
 		if address, ok := deviceToPcieVersionMap[dev]; ok {
 			pcieVersion, _ = c.nvmePciCtl.pciVersion(address)
 			pcieVersion = fmt.Sprintf("%s, %s", pcieVersion, versionToSpeedMap[pcieVersion])
-		}
-
-		smartJSON, exists := getDeviceResult(smartctlResult, stats.DeviceName)
-		if !exists {
-			c.logger.Info("get device result from smartctl failed", "deviceName", stats.DeviceName)
 		}
 
 		info, err := getUdevDeviceProperties(stats.MajorNumber, stats.MinorNumber)
@@ -381,89 +405,8 @@ func (c *diskstatsCollector) Update(ch chan<- prometheus.Metric) error {
 			}
 			ch <- c.descs[i].mustNewConstMetric(val, dev)
 		}
-		if smartJSON != nil {
-			fieldDesc := prometheus.NewDesc(
-				prometheus.BuildFQName(namespace, diskSubsystem, "temp_celsius"),
-				"temp_celsius from smartctl",
-				[]string{"device"},
-				nil,
-			)
-			ch <- prometheus.MustNewConstMetric(fieldDesc, prometheus.GaugeValue, float64(smartJSON.Temperature.Current), dev)
-
-			fieldDesc = prometheus.NewDesc(
-				prometheus.BuildFQName(namespace, diskSubsystem, "power_on_hours"),
-				"power_on_hours from smartctl",
-				[]string{"device"},
-				nil,
-			)
-			powerOnHours := int64(smartJSON.PowerOnTime.Hours)
-			if smartJSON.Device.Type == "nvme" {
-				powerOnHours = smartJSON.NvmeSmartHealthInformationLog.PowerOnHours
-			}
-			sataVersion := ""
-			if smartJSON.Device.Type == "sat" {
-				sataVersion = fmt.Sprintf("%s, %s", smartJSON.SataVersion.Name, smartJSON.SataInterfaceSpeed.Current.String)
-			}
-			ch <- prometheus.MustNewConstMetric(fieldDesc, prometheus.GaugeValue, float64(powerOnHours), dev)
-
-			ch <- c.smartctlDesc.mustNewConstMetric(1.0,
-				dev,
-				smartJSON.Device.Name,
-				smartJSON.Device.Type,
-				smartJSON.SerialNumber,
-				smartJSON.ModelName,
-				smartJSON.Vendor,
-				strconv.FormatBool(smartJSON.SmartStatus.Passed),
-				smartJSON.FirmwareVersion,
-				strconv.FormatInt(smartJSON.UserCapacity.Bytes, 10),
-				smartJSON.Device.Protocol,
-				strconv.FormatInt(int64(smartJSON.LogicalBlockSize), 10),
-				strconv.FormatInt(int64(smartJSON.PhysicalBlockSize), 10),
-				func() string {
-					if smartJSON.RotationRate > 0 {
-						return "1"
-					}
-					return "0"
-				}(),
-				pcieVersion,
-				sataVersion,
-			)
-
-			fieldDesc = prometheus.NewDesc(
-				prometheus.BuildFQName(namespace, diskSubsystem, "data_bytes_written"),
-				"data_bytes_written from smartctl",
-				[]string{"device"},
-				nil,
-			)
-			dataBytesWritten := int64(0)
-			if smartJSON.Device.Type == "nvme" {
-				dataBytesWritten = smartJSON.NvmeSmartHealthInformationLog.DataUnitsWritten * 512000
-			} else {
-				for _, t := range smartJSON.AtaSmartAttributes.Table {
-					if t.Name == "Total_LBAs_Written" {
-						dataBytesWritten = t.Raw.Value * int64(smartJSON.LogicalBlockSize)
-					}
-				}
-			}
-			ch <- prometheus.MustNewConstMetric(fieldDesc, prometheus.CounterValue, float64(dataBytesWritten), dev)
-
-			fieldDesc = prometheus.NewDesc(
-				prometheus.BuildFQName(namespace, diskSubsystem, "data_bytes_read"),
-				"data_bytes_read from smartctl",
-				[]string{"device"},
-				nil,
-			)
-			dataBytesRead := int64(0)
-			if smartJSON.Device.Type == "nvme" {
-				dataBytesRead = smartJSON.NvmeSmartHealthInformationLog.DataUnitsRead * 512000
-			} else {
-				for _, t := range smartJSON.AtaSmartAttributes.Table {
-					if t.Name == "Total_LBAs_Read" {
-						dataBytesRead = t.Raw.Value * int64(smartJSON.LogicalBlockSize)
-					}
-				}
-			}
-			ch <- prometheus.MustNewConstMetric(fieldDesc, prometheus.CounterValue, float64(dataBytesRead), dev)
+		if isPhysicalDisk(dev, info) {
+			c.updateSmart(ch, dev, info, queueStats.Rotational, pcieVersion, smartctlHints)
 		}
 
 		if fsType := info[udevIDFSType]; fsType != "" {
@@ -572,48 +515,88 @@ func getUdevDeviceProperties(major, minor uint32) (udevInfo, error) {
 	return info, nil
 }
 
-func (c *diskstatsCollector) scan() (map[string]*smartctlDeviceJSON, error) {
+// smartctlScanHints maps short device names (e.g. "sda", "nvme0") to the
+// device found by smartctl --scan-open. Disks are discovered from
+// /proc/diskstats; the scan only provides smartctl's device type detection.
+func (c *diskstatsCollector) smartctlScanHints() map[string]scanDevice {
+	hints := make(map[string]scanDevice)
 	if c.smartctl == nil {
-		return nil, fmt.Errorf("smartctl is nil in diskstatsCollector")
+		return hints
 	}
 	devices, err := c.smartctl.scan()
 	if err != nil {
-		return nil, fmt.Errorf("smartctl scan device error: %w", err)
+		c.logger.Debug("Failed to scan devices with smartctl", "err", err)
+		return hints
 	}
-	result := make(map[string]*smartctlDeviceJSON)
 	for _, device := range devices {
-		res, err := c.smartctl.scanDevice(device.Name, device.Type)
-		if err != nil {
-			return nil, fmt.Errorf("smarctl scan device: %s, error: %w", device.Name, err)
-		}
-		if strings.Contains(strings.ToUpper(res.SCSIVendor), "QEMU") {
-			continue
-		}
-		result[device.Name] = res
+		hints[strings.TrimPrefix(device.Name, "/dev/")] = device
 	}
-	return result, nil
+	return hints
 }
 
-func getDeviceResult(deviceMap map[string]*smartctlDeviceJSON, shortDeviceName string) (*smartctlDeviceJSON, bool) {
-	fullPath := "/dev/" + shortDeviceName
-	if r, exists := deviceMap[fullPath]; exists {
-		return r, true
+// updateSmart always exposes node_disk_smartctl_info for a physical disk,
+// falling back to sysfs/udev when SMART data is unavailable. Metrics that
+// only SMART can provide are omitted unless the read succeeded.
+func (c *diskstatsCollector) updateSmart(ch chan<- prometheus.Metric, dev string, info udevInfo, rotational uint64, pcieVersion string, hints map[string]scanDevice) {
+	var (
+		smart  *smartctlDeviceJSON
+		status = smartStatusError
+	)
+	if c.smartctl != nil {
+		name, deviceType := smartctlTarget(dev, info, hints)
+		var err error
+		smart, status, err = c.smartctl.scanDevice(name, deviceType)
+		if err != nil {
+			c.logger.Debug("SMART data unavailable", "device", dev, "status", status, "err", err)
+		}
 	}
 
-	for devPath := range deviceMap {
-		if strings.HasPrefix(devPath, "/dev/") {
-			deviceName := strings.TrimPrefix(devPath, "/dev/")
-			if deviceName == shortDeviceName {
-				fullPath = devPath
-			}
-			if strings.HasPrefix(shortDeviceName, deviceName) {
-				fullPath = devPath
-			}
-			if strings.HasPrefix(deviceName, shortDeviceName) {
-				fullPath = devPath
+	d := mergeDiskInfo(systemDiskInfo(dev, info, rotational), smart, status)
+	ch <- c.smartctlDesc.mustNewConstMetric(1.0,
+		dev,
+		d.name,
+		d.deviceType,
+		d.serial,
+		d.model,
+		d.vendor,
+		d.healthOK,
+		d.firmware,
+		strconv.FormatInt(d.capacity, 10),
+		d.protocol,
+		strconv.FormatInt(d.logicalBlockSize, 10),
+		strconv.FormatInt(d.physicalBlockSize, 10),
+		d.rotational,
+		pcieVersion,
+		d.sataVersion,
+		string(status),
+	)
+
+	if status != smartStatusOK {
+		return
+	}
+
+	ch <- c.tempCelsiusDesc.mustNewConstMetric(float64(smart.Temperature.Current), dev)
+
+	powerOnHours := int64(smart.PowerOnTime.Hours)
+	if smart.Device.Type == "nvme" {
+		powerOnHours = smart.NvmeSmartHealthInformationLog.PowerOnHours
+	}
+	ch <- c.powerOnHoursDesc.mustNewConstMetric(float64(powerOnHours), dev)
+
+	var dataBytesWritten, dataBytesRead int64
+	if smart.Device.Type == "nvme" {
+		dataBytesWritten = smart.NvmeSmartHealthInformationLog.DataUnitsWritten * 512000
+		dataBytesRead = smart.NvmeSmartHealthInformationLog.DataUnitsRead * 512000
+	} else {
+		for _, t := range smart.AtaSmartAttributes.Table {
+			switch t.Name {
+			case "Total_LBAs_Written":
+				dataBytesWritten = t.Raw.Value * int64(smart.LogicalBlockSize)
+			case "Total_LBAs_Read":
+				dataBytesRead = t.Raw.Value * int64(smart.LogicalBlockSize)
 			}
 		}
 	}
-	r, exists := deviceMap[fullPath]
-	return r, exists
+	ch <- c.dataBytesWrittenDesc.mustNewConstMetric(float64(dataBytesWritten), dev)
+	ch <- c.dataBytesReadDesc.mustNewConstMetric(float64(dataBytesRead), dev)
 }
