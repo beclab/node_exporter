@@ -3,8 +3,10 @@ package collector
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"time"
 
 	"github.com/prometheus/node_exporter/collector/utils"
@@ -47,17 +49,40 @@ type scanDevice struct {
 	Type string
 }
 
-func (s *Smartctl) scan() ([]scanDevice, error) {
-	cmd := execCommand(s.Path, scanArgs...)
+// smartStatus describes whether a smartctl read produced usable SMART data.
+type smartStatus string
+
+const (
+	smartStatusOK          smartStatus = "ok"
+	smartStatusStandby     smartStatus = "standby"
+	smartStatusUnsupported smartStatus = "unsupported"
+	smartStatusError       smartStatus = "error"
+)
+
+// Bits of smartctl's exit status, see smartctl(8) "RETURN VALUES".
+// Bits 2 and above report SMART problems while the data is still valid.
+const (
+	smartctlExitCommandLine = 1 << 0
+	smartctlExitDeviceOpen  = 1 << 1
+)
+
+var smartctlLowPowerModeRe = regexp.MustCompile(`(?i)device is in \S+ mode`)
+
+func (s *Smartctl) command(args []string) *exec.Cmd {
 	if s.UseSudo {
-		cmd = execCommand("sudo", append([]string{"-n", s.Path}, scanArgs...)...)
+		return execCommand("sudo", append([]string{"-n", s.Path}, args...)...)
 	}
-	out, err := CombinedOutputTimeout(cmd, s.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("error running smartctl with %s: %w", scanArgs, err)
+	return execCommand(s.Path, args...)
+}
+
+func (s *Smartctl) scan() ([]scanDevice, error) {
+	stdout, stderr, err := OutputTimeout(s.command(scanArgs), s.Timeout)
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		return nil, fmt.Errorf("error running smartctl with %s: %w, stderr: %q", scanArgs, err, stderr)
 	}
 	var scan smartctlScanJSON
-	if err := json.Unmarshal(out, &scan); err != nil {
+	if err := json.Unmarshal(stdout, &scan); err != nil {
 		return nil, fmt.Errorf("error unmarshalling smartctl scan output: %w", err)
 	}
 	devices := make([]scanDevice, 0)
@@ -74,32 +99,65 @@ func (s *Smartctl) scan() ([]scanDevice, error) {
 	return devices, nil
 }
 
-func (s *Smartctl) scanDevice(deviceName, deviceType string) (*smartctlDeviceJSON, error) {
+// scanDevice reads SMART data of a single device. The returned device is
+// non-nil whenever smartctl produced JSON, even if the status is not ok, so
+// callers can still use the identity fields from smartctl's device probe.
+// The error describes why the status is not ok.
+func (s *Smartctl) scanDevice(deviceName, deviceType string) (*smartctlDeviceJSON, smartStatus, error) {
 	args := []string{"--json", "--all", deviceName, "--device", deviceType, "--nocheck=" + s.NoCheck}
-	cmd := execCommand(s.Path, args...)
-	if s.UseSudo {
-		cmd = execCommand("sudo", append([]string{"-n", s.Path}, args...)...)
+	stdout, stderr, err := OutputTimeout(s.command(args), s.Timeout)
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		return nil, smartStatusError, fmt.Errorf("error running smartctl with %s: %w, stderr: %q", args, err, stderr)
 	}
 	var device smartctlDeviceJSON
-	out, err := CombinedOutputTimeout(cmd, s.Timeout)
-	if err != nil {
-		// Error running the command and unable to parse the JSON, then bail
-		if jsonErr := json.Unmarshal(out, &device); jsonErr != nil {
-			return nil, fmt.Errorf("error running smartctl with %s: %w", args, err)
-		}
+	if err := json.Unmarshal(stdout, &device); err != nil {
+		return nil, smartStatusError, fmt.Errorf("error unmarshalling smartctl output with %s: %w, stderr: %q", args, err, stderr)
+	}
+	status := classifySmartctlResult(&device)
+	if status != smartStatusOK {
+		return &device, status, fmt.Errorf("smartctl with %s: exit_status %d, messages %q", args, device.Smartctl.ExitStatus, smartctlMessages(&device))
+	}
+	return &device, status, nil
+}
 
-		// If we were able to parse the result, then only exit if we get an error
-		// as sometimes we can get warnings, that still produce data.
-		if len(device.Smartctl.Messages) > 0 &&
-			device.Smartctl.Messages[0].Severity == "error" &&
-			device.Smartctl.Messages[0].String != "" {
-			return nil, fmt.Errorf("error running smartctl with %s got smartctl error message: %s", args, device.Smartctl.Messages[0].String)
+func classifySmartctlResult(device *smartctlDeviceJSON) smartStatus {
+	exitStatus := device.Smartctl.ExitStatus
+	if exitStatus&smartctlExitCommandLine != 0 {
+		return smartStatusError
+	}
+	if exitStatus&smartctlExitDeviceOpen != 0 {
+		for _, m := range device.Smartctl.Messages {
+			if smartctlLowPowerModeRe.MatchString(m.String) {
+				return smartStatusStandby
+			}
 		}
+		return smartStatusUnsupported
 	}
-	if err := json.Unmarshal(out, &device); err != nil {
-		return nil, fmt.Errorf("error unable to unmarshall response %s: %w", args, err)
+	if device.ModelName == "" && device.SerialNumber == "" && device.UserCapacity.Bytes == 0 {
+		return smartStatusUnsupported
 	}
-	return &device, nil
+	return smartStatusOK
+}
+
+func smartctlMessages(device *smartctlDeviceJSON) []string {
+	messages := make([]string, 0, len(device.Smartctl.Messages))
+	for _, m := range device.Smartctl.Messages {
+		messages = append(messages, m.Severity+": "+m.String)
+	}
+	return messages
+}
+
+// OutputTimeout runs the command and returns stdout and stderr separately.
+func OutputTimeout(c *exec.Cmd, timeout time.Duration) ([]byte, []byte, error) {
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+	if err := c.Start(); err != nil {
+		return nil, nil, err
+	}
+	err := utils.WaitTimeout(c, timeout)
+	return stdout.Bytes(), stderr.Bytes(), err
 }
 
 func CombinedOutputTimeout(c *exec.Cmd, timeout time.Duration) ([]byte, error) {
@@ -149,7 +207,7 @@ type smartctlDeviceJSON struct {
 	SCSIGrownDefectList              int    `json:"scsi_grown_defect_list"`
 	LogicalBlockSize                 int    `json:"logical_block_size"`
 	PhysicalBlockSize                int    `json:"physical_block_size"`
-	RotationRate                     int    `json:"rotation_rate"`
+	RotationRate                     *int   `json:"rotation_rate"`
 	SCSITransportProtocol            struct {
 		Name string `json:"name"`
 	} `json:"scsi_transport_protocol"`
@@ -178,7 +236,7 @@ type smartctlDeviceJSON struct {
 		Current InterfaceSpeed `json:"current"`
 	} `json:"interface_speed"`
 	SmartStatus struct {
-		Passed bool `json:"passed"`
+		Passed *bool `json:"passed"`
 	} `json:"smart_status"`
 	NvmeSmartHealthInformationLog struct {
 		CriticalWarning         int64 `json:"critical_warning"`
